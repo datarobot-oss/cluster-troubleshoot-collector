@@ -1,0 +1,3 @@
+# No external Python packages are required.
+# The collector uses Python 3.10+ standard library plus an existing kubectl binary.
+# Helm is optional. Support-side log analysis is intentionally not part of this runtime.
