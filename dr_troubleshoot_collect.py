@@ -13,7 +13,7 @@ Main logic:
   3. For each snapshot, run status/config commands and bounded log collection
      concurrently with asyncio, limited by --parallel.
   4. Print compact phase milestones and failures by default. Use --verbose for
-     the complete START, RUNNING, DONE, FAILED, and TIMEOUT stream.
+     the complete START, RUNNING, DONE, SKIPPED, FAILED, and TIMEOUT stream.
   5. Write command outputs to files, apply local privacy processing, generate
      profiling summaries, and zip only sanitized evidence. Log analysis is a
      separate DataRobot Support workflow and is never invoked by this collector.
@@ -391,6 +391,7 @@ async def run_command(
     command: str,
     timeout_seconds: int,
     reporter: ProgressReporter | None,
+    nonzero_event_classifier: Callable[[str], str | None] | None = None,
 ) -> CommandResult:
     argv = collect_only_command_argv(name, command)
     started = dt.datetime.now(dt.timezone.utc)
@@ -460,7 +461,11 @@ async def run_command(
         elif proc.returncode == 0:
             event = "DONE"
         else:
-            event = "FAILED"
+            event = (
+                nonzero_event_classifier(stderr)
+                if nonzero_event_classifier is not None
+                else None
+            ) or "FAILED"
         reporter.emit(
             event,
             name,
@@ -936,9 +941,22 @@ async def collect_log_task(
 ) -> tuple[LogTask, CommandResult]:
     async with semaphore:
         result = await run_command(
-            task.label, task.command, timeout_seconds, reporter
+            task.label,
+            task.command,
+            timeout_seconds,
+            reporter,
+            nonzero_event_classifier=(
+                classify_previous_log_nonzero if task.mode == "previous" else None
+            ),
         )
     return task, result
+
+
+def classify_previous_log_nonzero(stderr: str) -> str | None:
+    lowered = stderr.casefold()
+    if "previous terminated container" in lowered and "not found" in lowered:
+        return "SKIPPED"
+    return None
 
 
 def write_logs_archive_files(
@@ -1323,17 +1341,18 @@ def render_privacy_startup_notice(args: argparse.Namespace) -> str:
             "- Direct identifiers such as email/login values, service accounts, and",
             "  customer-supplied private literals become typed HMAC aliases.",
             "- Opaque user/customer/tenant/account IDs, generic UUIDs, trace/request/",
-            "  correlation IDs, and Kubernetes metadata UIDs remain unchanged.",
+            "  correlation IDs, and Kubernetes metadata UIDs remain unchanged unless",
+            "  they match a high-confidence personal-data or secret pattern.",
             f"- Network policy: {args.privacy_network}.",
             f"  {network_notice}",
             "- Operational Namespace, Node, Pod, workload-controller, Job, and CronJob",
-            "  names are intentionally retained unchanged.",
+            "  names are retained unless a name matches a high-confidence privacy pattern.",
             "- Retained application context includes project, dataset, application-job,",
             "  model, and deployment/application IDs.",
             "- Strict mode retains diagnostic signals and bounded context, not complete",
             "  application-log windows.",
-            "- A mandatory residual scan blocks ZIP creation if a high-confidence secret",
-            "  or personal-data pattern remains. There is no CLI/environment bypass.",
+            "- A mandatory residual scan repairs high-confidence findings and verifies",
+            "  the result again. ZIP creation is blocked only if a finding remains.",
             "- Audit output may show intentionally retained operational resource names",
             "  in file paths, but never prints protected secret or personal values.",
             "- Pseudonym scope:",
@@ -1359,7 +1378,7 @@ def render_compact_startup_notice(args: argparse.Namespace) -> str:
             "DataRobot Troubleshooting Collector",
             (
                 f"Privacy: {args.privacy_mode}; network={args.privacy_network}; "
-                "local processing; mandatory fail-closed residual scan; no collection "
+                "local processing; residual repair plus fail-closed verification; no collection "
                 "upload or telemetry."
             ),
             "Terminal output: compact. Use --verbose for every command and privacy step.",
@@ -1387,6 +1406,8 @@ def render_privacy_completion_summary(manifest: dict) -> str:
             f"Files scanned: {manifest.get('files_scanned', 0)}",
             f"Unique typed aliases created: {alias_total}",
             f"Redaction and omission actions: {redaction_total}",
+            "Residual findings remediated: "
+            f"{manifest.get('residual_remediations') or 'none'}",
             f"Residual high-confidence findings: {manifest.get('residual_findings') or 'none'}",
             "No protected secret or personal values are printed; retained operational",
             "Kubernetes names may appear in per-file audit paths.",

@@ -68,11 +68,11 @@ Default behavior:
 - Parallel commands: 8
 - Helm release: auto-detect newest release in the namespace
 - Privacy: strict diagnostic-signal mode
-- Residual privacy scan: fail closed before zip creation
+- Residual privacy scan: repair, verify again, then fail closed if necessary
 - LLM/log analyzer: not included; Support analyzes reviewed ZIPs separately
 - Terminal output: compact; failures and timeouts remain visible
 
-In strict mode, support-visible logs retain sanitized errors, exceptions, warnings, retries, timeouts, crashes, and relevant lifecycle lines with small context windows. Email/login values, service accounts, customer-supplied private literals, protected IP/host values, phones, and MAC addresses become typed aliases. Secret values and literal environment values are removed. Namespace, Node, Pod, workload-controller, Job, and CronJob names remain unchanged. Opaque identity IDs, Kubernetes UIDs, generic UUIDs, trace/request/correlation IDs, and application/project/model/deployment IDs also remain unchanged for diagnostic correlation. The pseudonym key is not put in either zip.
+In strict mode, support-visible logs retain sanitized errors, exceptions, warnings, retries, timeouts, crashes, and relevant lifecycle lines with small context windows. Email/login values, service accounts, customer-supplied private literals, protected IP/host values, phones, and MAC addresses become typed aliases. Secret values and literal environment values are removed. Namespace, Node, Pod, workload-controller, Job, and CronJob names normally remain unchanged for diagnostic correlation, as do opaque identity IDs, Kubernetes UIDs, generic UUIDs, trace/request/correlation IDs, and application/project/model/deployment IDs. If one of these values matches a high-confidence personal-data or secret pattern, it is pseudonymized or redacted. The pseudonym key is not put in either zip.
 
 ## Send Output To Support
 
@@ -93,7 +93,7 @@ troubleshooting-output/collector-logs/dr-troubleshoot-<timestamp>-collector.log
 
 The collector log is privacy-processed but is not included in either evidence ZIP. Attach this file separately only when Support needs to troubleshoot the collector itself.
 
-Both zip files contain `privacy_report.txt` and `privacy_manifest.json`. The text report explains the trust boundary, every protection method, aggregate results, and per-file counts without showing source values. Before attaching the archives, read the report and verify that manifest field `safe_to_archive` is `true`. If the residual scan finds a high-confidence secret or personal-data pattern, the collector fails without creating the new archives.
+Both zip files contain `privacy_report.txt` and `privacy_manifest.json`. The text report explains the trust boundary, every protection method, aggregate results, and per-file counts without showing source values. Before attaching the archives, read the report and verify that manifest field `safe_to_archive` is `true`. If the first residual scan finds a high-confidence pattern, the collector removes it and verifies the files again. The collector fails without creating new archives only when a finding remains after remediation.
 
 The default terminal view is intentionally compact. It shows major phases, failures, timeouts, and final output paths so errors are not hidden by successful command messages.
 
@@ -103,7 +103,7 @@ Use `--verbose` when the complete command stream and privacy progress are needed
 ./run_troubleshoot_collector.sh --verbose
 ```
 
-Verbose mode prints the full privacy/data-handling notice, `START`, `RUNNING`, `DONE`, `FAILED`, and `TIMEOUT` records, and per-file privacy processing. The same detail is written to the separate collector log even in compact mode. Use `--quiet` to suppress non-error progress; failures and timeouts are still printed.
+Verbose mode prints the full privacy/data-handling notice, `START`, `RUNNING`, `DONE`, `SKIPPED`, `FAILED`, and `TIMEOUT` records, and per-file privacy processing. The same detail is written to the separate collector log even in compact mode. An optional previous container log that no longer exists is `SKIPPED`, not treated as a collector failure. Use `--quiet` to suppress non-error progress; actionable failures and timeouts are still printed.
 
 ## Optional Configuration
 

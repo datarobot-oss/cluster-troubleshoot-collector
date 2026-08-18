@@ -77,7 +77,8 @@ class EnvironmentParsingTests(unittest.TestCase):
         self.assertIn("mandatory residual scan", notice)
         self.assertIn("Secure deletion is not claimed", notice)
         self.assertIn("No LLM, model endpoint, analyzer", notice)
-        self.assertIn("names are intentionally retained unchanged", notice)
+        self.assertIn("names are retained unless", notice)
+        self.assertIn("high-confidence privacy pattern", notice)
         self.assertIn("project, dataset, application-job", notice)
         self.assertIn("metadata UIDs remain unchanged", notice)
         self.assertIn("Network policy: pseudonymize", notice)
@@ -232,11 +233,14 @@ class CollectorOutputTests(unittest.TestCase):
 
             reporter.emit("START", "pods", command="kubectl get pods")
             reporter.emit("DONE", "pods", returncode=0)
+            reporter.emit("SKIPPED", "optional-previous-log", returncode=1)
             reporter.emit("FAILED", "events", returncode=1)
             reporter.emit("READY", "snapshot-1", extra="safe_to_archive=true")
 
             self.assertNotIn("START", stdout.getvalue())
             self.assertNotIn("DONE", stdout.getvalue())
+            self.assertNotIn("SKIPPED", stdout.getvalue())
+            self.assertNotIn("SKIPPED", stderr.getvalue())
             self.assertIn("READY", stdout.getvalue())
             self.assertIn("FAILED", stderr.getvalue())
             self.assertIn(str(log_path), stderr.getvalue())
@@ -244,7 +248,24 @@ class CollectorOutputTests(unittest.TestCase):
             self.assertIn("START", detailed_log)
             self.assertIn("command='kubectl get pods'", detailed_log)
             self.assertIn("DONE", detailed_log)
+            self.assertIn("SKIPPED", detailed_log)
             self.assertIn("FAILED", detailed_log)
+
+    def test_missing_previous_container_log_is_classified_as_skipped(self) -> None:
+        stderr = (
+            'Error from server (BadRequest): previous terminated container "api" '
+            'in pod "api-123" not found\n'
+        )
+
+        self.assertEqual(
+            collector.classify_previous_log_nonzero(stderr),
+            "SKIPPED",
+        )
+        self.assertIsNone(
+            collector.classify_previous_log_nonzero(
+                "Error from server (Forbidden): access denied"
+            )
+        )
 
     def test_verbose_progress_prints_full_command_stream(self) -> None:
         reporter = collector.ProgressReporter(
@@ -753,6 +774,64 @@ class PrivacyModuleTests(unittest.TestCase):
                 manifest["data_handling"]["private_network_topology_retained"]
             )
 
+    def test_sensitive_values_are_not_retained_as_operational_identifiers(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            status_dir = root / "statuses-configs"
+            log_dir = root / "combined-logs"
+            status_dir.mkdir()
+            log_dir.mkdir()
+            evidence = status_dir / "operational_ids.json"
+            protected_values = {
+                "application_id": "john.smith@example.com",
+                "project_id": "10.24.3.8",
+                "dataset_id": "415-555-2671",
+                "model_id": "A" * 96,
+            }
+            evidence.write_text(json.dumps(protected_values), encoding="utf-8")
+
+            manifest = apply_privacy_to_collector_output(
+                status_dir,
+                log_dir,
+                PrivacyContext(b"v" * 32, mode="balanced"),
+                fail_closed=True,
+            )
+
+            rendered = evidence.read_text(encoding="utf-8")
+            self.assertTrue(manifest["safe_to_archive"])
+            self.assertFalse(manifest["residual_findings"])
+            for raw_value in protected_values.values():
+                self.assertNotIn(raw_value, rendered)
+
+    def test_nonretained_ip_node_name_is_pseudonymized_before_residual_scan(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            status_dir = root / "statuses-configs"
+            log_dir = root / "combined-logs"
+            status_dir.mkdir()
+            log_dir.mkdir()
+            evidence = status_dir / "node.json"
+            evidence.write_text(
+                json.dumps(
+                    {
+                        "apiVersion": "v1",
+                        "kind": "Node",
+                        "metadata": {"name": "10.24.3.8"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            manifest = apply_privacy_to_collector_output(
+                status_dir,
+                log_dir,
+                PrivacyContext(b"n" * 32, mode="balanced"),
+                fail_closed=True,
+            )
+
+            self.assertTrue(manifest["safe_to_archive"])
+            self.assertNotIn("10.24.3.8", evidence.read_text(encoding="utf-8"))
+
     def test_operational_network_annotations_and_node_addresses_follow_policy(self) -> None:
         context = PrivacyContext(
             b"x" * 32,
@@ -1124,7 +1203,7 @@ class PrivacyModuleTests(unittest.TestCase):
                 (status_dir / "pod.json").read_text(encoding="utf-8"),
             )
 
-    def test_residual_scan_blocks_archive_when_sanitization_misses(self) -> None:
+    def test_residual_scan_repairs_a_missed_pattern_before_archiving(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             status_dir = root / "statuses-configs"
@@ -1142,23 +1221,112 @@ class PrivacyModuleTests(unittest.TestCase):
                 "sanitize_text",
                 side_effect=lambda value: str(value),
             ):
-                with self.assertRaisesRegex(PrivacyError, "email=1"):
-                    apply_privacy_to_collector_output(
-                        status_dir,
-                        log_dir,
-                        context,
-                        fail_closed=True,
-                    )
+                progress_messages: list[str] = []
+                manifest = apply_privacy_to_collector_output(
+                    status_dir,
+                    log_dir,
+                    context,
+                    fail_closed=True,
+                    progress=progress_messages.append,
+                )
+
+            self.assertTrue(manifest["safe_to_archive"])
+            self.assertFalse(manifest["residual_findings"])
+            self.assertEqual(manifest["residual_remediations"], {"email": 1})
+            self.assertNotIn(
+                "john.smith@example.com",
+                (status_dir / "unexpected.txt").read_text(encoding="utf-8"),
+            )
+            self.assertIn("Re-running verification", "\n".join(progress_messages))
+
+    def test_residual_hardening_repairs_supported_pattern_categories(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            status_dir = root / "statuses-configs"
+            log_dir = root / "combined-logs"
+            status_dir.mkdir()
+            log_dir.mkdir()
+            target = status_dir / "unexpected.txt"
+            target.write_text(
+                "\n".join(
+                    [
+                        "contact=john.smith@example.com",
+                        "public=8.8.8.8 ipv6=2001:4860:4860::8888",
+                        "mac=aa:bb:cc:dd:ee:ff phone=415-555-2671",
+                        "password=customer-secret",
+                        "Authorization: Bearer abcdefgh1234",
+                        "access=AKIAABCDEFGHIJKLMNOP",
+                        "jwt=eyJabcdefgh.abcdefghij.abcdefghij",
+                        "blob=" + "B" * 96,
+                        "-----BEGIN PRIVATE KEY-----\n"
+                        + "C" * 96
+                        + "\n-----END PRIVATE KEY-----",
+                        "-----BEGIN CERTIFICATE-----\n"
+                        + "D" * 96
+                        + "\n-----END CERTIFICATE-----",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            context = PrivacyContext(b"q" * 32, mode="balanced")
+
+            with patch.object(
+                context,
+                "sanitize_text",
+                side_effect=lambda value: str(value),
+            ):
+                manifest = apply_privacy_to_collector_output(
+                    status_dir,
+                    log_dir,
+                    context,
+                    fail_closed=True,
+                )
+
+            self.assertTrue(manifest["safe_to_archive"])
+            self.assertFalse(manifest["residual_findings"])
+            self.assertGreaterEqual(
+                sum(manifest["residual_remediations"].values()),
+                12,
+            )
+
+    def test_residual_scan_still_blocks_if_remediation_does_not_clear_it(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            status_dir = root / "statuses-configs"
+            log_dir = root / "combined-logs"
+            status_dir.mkdir()
+            log_dir.mkdir()
+            (status_dir / "unexpected.txt").write_text(
+                "contact=john.smith@example.com\n",
+                encoding="utf-8",
+            )
+            context = PrivacyContext(b"f" * 32, mode="strict")
+
+            with (
+                patch.object(
+                    context,
+                    "sanitize_text",
+                    side_effect=lambda value: str(value),
+                ),
+                patch(
+                    "dr_troubleshoot_privacy._remediate_residual_findings",
+                    return_value=({}, 0),
+                ),
+                self.assertRaisesRegex(PrivacyError, "email=1"),
+            ):
+                apply_privacy_to_collector_output(
+                    status_dir,
+                    log_dir,
+                    context,
+                    fail_closed=True,
+                )
 
             manifest = json.loads(
                 (status_dir / "privacy_manifest.json").read_text(encoding="utf-8")
             )
             self.assertFalse(manifest["safe_to_archive"])
             self.assertEqual(manifest["residual_findings"], {"email": 1})
-            blocked_report = (status_dir / "privacy_report.txt").read_text(
-                encoding="utf-8"
-            )
-            self.assertIn("BLOCKED - DO NOT SHARE", blocked_report)
 
     def test_residual_scan_only_accepts_exact_assignment_redaction_markers(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -1196,13 +1364,18 @@ class PrivacyModuleTests(unittest.TestCase):
                 "sanitize_text",
                 side_effect=lambda value: str(value),
             ):
-                with self.assertRaisesRegex(PrivacyError, "sensitive_assignment=1"):
-                    apply_privacy_to_collector_output(
-                        status_dir,
-                        log_dir,
-                        context,
-                        fail_closed=True,
-                    )
+                manifest = apply_privacy_to_collector_output(
+                    status_dir,
+                    log_dir,
+                    context,
+                    fail_closed=True,
+                )
+            self.assertTrue(manifest["safe_to_archive"])
+            self.assertEqual(
+                manifest["residual_remediations"],
+                {"sensitive_assignment": 1},
+            )
+            self.assertNotIn("still-secret", target.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

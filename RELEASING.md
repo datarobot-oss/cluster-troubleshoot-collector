@@ -9,7 +9,7 @@ Before the first public release:
 3. Confirm that `.env`, `troubleshooting-output/`, privacy key files, customer literal files, local archives, and editor artifacts are absent.
 4. Run an approved secret scanner over both the standalone tree and its complete history.
 5. Enable GitHub secret scanning, push protection, and private vulnerability reporting where available.
-6. Update `CHANGELOG.md`, select the release version, and run the test and release build:
+6. Select the release version and run the test and release build:
 
    ```bash
    make test

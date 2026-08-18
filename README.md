@@ -47,14 +47,14 @@ Manual remediation commands are not automated:
 Privacy processing is always applied before the customer-facing archives are created:
 
 - `strict` mode, the default, keeps sanitized error, exception, warning, retry, timeout, crash, and lifecycle evidence with bounded context instead of full application-log windows.
-- Kubernetes JSON is handled structurally. Secret payloads and literal environment values are removed; direct email/login values, service-account names, customer-supplied private literals, public IPs, URL hosts, phones, and MAC addresses are replaced with typed HMAC aliases. Namespace, Node, Pod, Deployment, ReplicaSet, ReplicationController, StatefulSet, DaemonSet, Job, and CronJob names are intentionally retained unchanged. Opaque user/customer/tenant/account IDs, Kubernetes UIDs, generic UUIDs, trace/request/correlation IDs, and project/dataset/application-job/model/deployment IDs are also retained for exact diagnostic correlation.
+- Kubernetes JSON is handled structurally. Secret payloads and literal environment values are removed; direct email/login values, service-account names, customer-supplied private literals, public IPs, URL hosts, phones, and MAC addresses are replaced with typed HMAC aliases. Namespace, Node, Pod, Deployment, ReplicaSet, ReplicationController, StatefulSet, DaemonSet, Job, and CronJob names are retained for correlation unless a value itself matches a high-confidence personal-data or secret pattern. The same exception applies to otherwise retained opaque user/customer/tenant/account IDs, Kubernetes UIDs, generic UUIDs, trace/request/correlation IDs, and project/dataset/application-job/model/deployment IDs.
 - Network handling is independent of log-volume mode. The default `--privacy-network pseudonymize` protects private and public IPs while retaining generic loopback/unspecified addresses. Explicit `--privacy-network retain-private` keeps non-public IPs for subnet and endpoint diagnosis, continues to pseudonymize public IPs, and discloses in the startup notice and audit that internal network topology is retained.
 - Aliases are stable within one collector invocation, so Support can correlate the same entity across status and log files without seeing the original value.
 - The alias key, raw-to-alias map, and optional customer literal dictionary are never included in an archive.
 - Duplicate logs produced by `kubectl cluster-info dump` are omitted in strict mode.
-- A residual scan always blocks zip creation if high-confidence secret or personal-data patterns remain; there is no CLI or environment bypass.
+- A residual scan repairs any remaining high-confidence patterns and verifies the sanitized files again. Zip creation is blocked only if a finding remains after remediation; there is no CLI or environment bypass.
 - Both customer-facing evidence zip archives contain `privacy_report.txt`, a human-readable explanation of what was protected and how, with aggregate/per-file counts and intentionally retained operational resource paths, but no protected secret or personal values.
-- Both archives also contain `privacy_manifest.json`, including policy version, structured transformation descriptions, per-file audit data, omissions, residual findings, and `safe_to_archive`.
+- Both archives also contain `privacy_manifest.json`, including policy version, structured transformation descriptions, per-file audit data, omissions, residual remediations, final residual findings, and `safe_to_archive`.
 
 This is de-identification/pseudonymization, not a mathematical guarantee of anonymity. Arbitrary personal names in unstructured messages cannot be reliably detected without a local language model. Put known customer, user, project, or dataset names in the optional literal file so they are pseudonymized deterministically.
 
@@ -71,10 +71,10 @@ Defaults:
 - Helm release: auto-detect newest release in namespace
 - Privacy mode: `strict`
 - Network privacy: `pseudonymize`
-- Privacy residual policy: fail closed
+- Privacy residual policy: remediate, verify again, then fail closed if necessary
 - LLM/log analyzer: not included; Support analyzes customer-approved ZIPs separately
 
-The script collects status/config commands and pod logs in parallel with `asyncio`. By default, the terminal shows only major phases, failures, timeouts, and final file paths. Use `--verbose` to print the complete `START`, `RUNNING`, `DONE`, `FAILED`, and `TIMEOUT` stream. Use `--quiet` to suppress non-error progress.
+The script collects status/config commands and pod logs in parallel with `asyncio`. By default, the terminal shows only major phases, actionable failures, timeouts, and final file paths. A normally unavailable optional `--previous` container log is recorded as `SKIPPED` in the separate collector log and does not appear as a terminal error. Use `--verbose` to print the complete `START`, `RUNNING`, `DONE`, `SKIPPED`, `FAILED`, and `TIMEOUT` stream. Use `--quiet` to suppress non-error progress.
 
 The full execution stream and privacy detail are always written to a privacy-processed `collector-logs/dr-troubleshoot-<timestamp>-collector.log`. This file stays outside both evidence ZIPs. With `--verbose`, the full privacy/data-handling notice and per-file privacy progress are also printed to the terminal. Protected source values are never printed.
 

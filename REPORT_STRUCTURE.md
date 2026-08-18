@@ -159,6 +159,7 @@ The same `privacy_manifest.json` is written into both customer-facing archives. 
 | `redactions` / `aliases_created` | Transformation counters, never source values |
 | `omitted_files` | Files excluded because policy could not safely retain them |
 | `file_summaries` | Sanitized path, action, byte counts, and category counts for each processed file |
+| `residual_remediations` | High-confidence patterns removed by the final hardening pass before verification |
 | `residual_findings` | High-confidence patterns still detected after processing |
 | `safe_to_archive` | Must be `true`; the collector does not create customer-facing archives otherwise |
 

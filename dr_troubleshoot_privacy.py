@@ -39,7 +39,7 @@ from typing import Any, Callable, Iterable, Sequence
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 
-PRIVACY_POLICY_VERSION = "1.6"
+PRIVACY_POLICY_VERSION = "1.7"
 SUPPORTED_PRIVACY_MODES = ("strict", "balanced")
 SUPPORTED_NETWORK_PRIVACY_POLICIES = ("pseudonymize", "retain-private")
 
@@ -65,8 +65,8 @@ PRIVACY_TRANSFORMATIONS = (
     {
         "category": "operational_resources_and_opaque_identifiers",
         "detects": "Kubernetes operational names and UIDs, application/project/dataset/job/model IDs, opaque user/customer/tenant/account IDs, generic UUIDs, and trace/request/correlation IDs",
-        "method": "intentional retention for component identification and cross-file correlation",
-        "output": "the original opaque operational identifier",
+        "method": "intentional retention for component identification and cross-file correlation, unless a value matches a high-confidence privacy pattern",
+        "output": "the original opaque operational identifier, or a typed pseudonym when privacy protection takes precedence",
     },
     {
         "category": "personal_and_network_identifiers",
@@ -95,8 +95,8 @@ PRIVACY_TRANSFORMATIONS = (
     {
         "category": "residual_high_confidence_patterns",
         "detects": "secret, credential, email, non-retained IP, MAC, phone, certificate, and encoded-data patterns after processing",
-        "method": "mandatory fail-closed verification",
-        "output": "customer ZIP creation is blocked when any finding remains",
+        "method": "mandatory remediation followed by fail-closed verification",
+        "output": "findings are removed and verified again; customer ZIP creation is blocked only when a finding remains",
     },
 )
 
@@ -412,6 +412,7 @@ class PrivacyStats:
     aliases_created: dict[str, int] = field(default_factory=dict)
     redactions: dict[str, int] = field(default_factory=dict)
     omitted_files: list[str] = field(default_factory=list)
+    residual_remediations: dict[str, int] = field(default_factory=dict)
     residual_findings: dict[str, int] = field(default_factory=dict)
     file_summaries: list[dict[str, Any]] = field(default_factory=list)
 
@@ -728,6 +729,36 @@ class PrivacyContext:
     def namespace(self, value: Any) -> str:
         return self.resource_name("namespace", value)
 
+    def _can_retain_operational_identifier(self, value: Any) -> bool:
+        raw = str(value or "")
+        if not raw:
+            return False
+        if any(
+            pattern.search(raw)
+            for pattern in (
+                _PRIVATE_KEY_RE,
+                _PUBLIC_PEM_RE,
+                _LONG_BASE64_RE,
+                _JWT_RE,
+                _AWS_ACCESS_KEY_RE,
+                _BEARER_RE,
+                _SENSITIVE_ASSIGNMENT_RE,
+                _EMAIL_RE,
+                _MAC_ADDRESS_RE,
+                _PHONE_RE,
+            )
+        ):
+            return False
+        for pattern in (_IP_CANDIDATE_RE, _IPV6_CANDIDATE_RE):
+            for match in pattern.finditer(raw):
+                try:
+                    parsed = ipaddress.ip_address(match.group(0))
+                except ValueError:
+                    continue
+                if not self.ip_is_intentionally_retained(parsed):
+                    return False
+        return True
+
     def _preserve_identifier(self, value: Any, *, protect_in_text: bool = True) -> str:
         raw = str(value or "")
         if not raw:
@@ -769,7 +800,10 @@ class PrivacyContext:
             return raw
         if resource_kind in {"container", "initcontainer"}:
             return raw
-        if resource_kind in _PRESERVED_OPERATIONAL_RESOURCE_KINDS:
+        if (
+            resource_kind in _PRESERVED_OPERATIONAL_RESOURCE_KINDS
+            and self._can_retain_operational_identifier(raw)
+        ):
             return self._preserve_identifier(raw)
         aliases = {
             "node": "node",
@@ -780,20 +814,27 @@ class PrivacyContext:
             "secret": "secret_name",
             "configmap": "config_name",
         }
-        return self.alias(aliases.get(resource_kind, "object"), raw)
+        alias_kind = aliases.get(
+            resource_kind,
+            resource_kind
+            if resource_kind in _PRESERVED_OPERATIONAL_RESOURCE_KINDS
+            else "object",
+        )
+        return self.alias(alias_kind, raw)
 
     def identity(self, kind: Any, value: Any) -> str:
         key = str(kind or "identity").casefold()
         identity_kind = _opaque_identifier_kind_from_key(key)
         raw = str(value or "")
-        if (
+        should_retain = (
             identity_kind in _PRESERVED_APPLICATION_IDENTIFIER_KINDS
             or identity_kind in {"uid", "uuid"}
             or (
                 identity_kind in _PRESERVED_OPAQUE_ID_KINDS
                 and _looks_opaque_identifier(raw)
             )
-        ):
+        )
+        if should_retain and self._can_retain_operational_identifier(raw):
             return self._preserve_identifier(
                 raw,
                 protect_in_text=(
@@ -1001,6 +1042,73 @@ class PrivacyContext:
             text,
         )
         return self._restore_preserved_identifiers(text)
+
+    def sanitize_residual_text(self, value: Any) -> tuple[str, dict[str, int]]:
+        """Remove residual high-confidence patterns without retaining known values."""
+        text = str(value or "").replace("\x00", "")
+        remediated: dict[str, int] = {}
+
+        def replace(
+            name: str,
+            pattern: re.Pattern[str],
+            replacement: str | Callable[[re.Match[str]], str],
+        ) -> None:
+            nonlocal text
+            text, count = pattern.subn(replacement, text)
+            if count:
+                remediated[name] = remediated.get(name, 0) + count
+                self.stats.increment_redaction(f"residual_{name}", count)
+
+        replace("private_key", _PRIVATE_KEY_RE, "<PRIVATE_KEY_REDACTED>")
+        replace("certificate_data", _PUBLIC_PEM_RE, "<CERTIFICATE_DATA_REDACTED>")
+        replace("jwt", _JWT_RE, "<JWT_REDACTED>")
+        replace("access_key", _AWS_ACCESS_KEY_RE, "<ACCESS_KEY_REDACTED>")
+        replace(
+            "authorization",
+            _BEARER_RE,
+            lambda match: match.group(1) + " <REDACTED>",
+        )
+
+        def replace_assignment(match: re.Match[str]) -> str:
+            if _is_redacted_assignment_value(match.group(4)):
+                return match.group(0)
+            remediated["sensitive_assignment"] = (
+                remediated.get("sensitive_assignment", 0) + 1
+            )
+            self.stats.increment_redaction("residual_sensitive_assignment")
+            return (
+                match.group(1)
+                + match.group(2)
+                + match.group(1)
+                + match.group(3)
+                + "<REDACTED>"
+            )
+
+        text = _SENSITIVE_ASSIGNMENT_RE.sub(replace_assignment, text)
+        replace("email", _EMAIL_RE, lambda match: self.alias("email", match.group(0)))
+
+        def replace_ip(match: re.Match[str]) -> str:
+            raw = match.group(0)
+            try:
+                parsed = ipaddress.ip_address(raw)
+            except ValueError:
+                return raw
+            if self.ip_is_intentionally_retained(parsed):
+                return raw
+            remediated["ip"] = remediated.get("ip", 0) + 1
+            self.stats.increment_redaction("residual_ip")
+            return self.ip(raw)
+
+        text = _IP_CANDIDATE_RE.sub(replace_ip, text)
+        text = _IPV6_CANDIDATE_RE.sub(replace_ip, text)
+        replace("mac_address", _MAC_ADDRESS_RE, lambda match: self.alias("mac", match.group(0)))
+        replace("phone", _PHONE_RE, lambda match: self.alias("phone", match.group(0)))
+        replace(
+            "encoded_blob",
+            _LONG_BASE64_RE,
+            lambda match: self.alias("encoded_blob", match.group(0)),
+        )
+        return text, remediated
 
 
 def _json_payload(text: str) -> tuple[Any, tuple[int, int] | None]:
@@ -1507,7 +1615,15 @@ def _is_redacted_assignment_value(value: str) -> bool:
 def _residual_scan(
     roots: Sequence[Path], context: PrivacyContext
 ) -> dict[str, int]:
+    findings, _affected_paths = _residual_scan_details(roots, context)
+    return findings
+
+
+def _residual_scan_details(
+    roots: Sequence[Path], context: PrivacyContext
+) -> tuple[dict[str, int], list[Path]]:
     findings: dict[str, int] = {}
+    affected_paths: set[Path] = set()
     checks = {
         "private_key": _PRIVATE_KEY_RE,
         "certificate_data": _PUBLIC_PEM_RE,
@@ -1553,7 +1669,30 @@ def _residual_scan(
                     count = sum(1 for _match in matches)
                 if count:
                     findings[name] = findings.get(name, 0) + count
-    return findings
+                    affected_paths.add(path)
+    return findings, sorted(affected_paths)
+
+
+def _remediate_residual_findings(
+    paths: Sequence[Path], context: PrivacyContext
+) -> tuple[dict[str, int], int]:
+    remediated: dict[str, int] = {}
+    files_rewritten = 0
+    for path in paths:
+        text = _read_text(path)
+        if text is None:
+            continue
+        safe_text, counts = context.sanitize_residual_text(text)
+        if not counts:
+            continue
+        before = len(text.encode("utf-8", errors="replace"))
+        after = len(safe_text.encode("utf-8", errors="replace"))
+        path.write_text(safe_text, encoding="utf-8")
+        context.stats.bytes_after += after - before
+        files_rewritten += 1
+        for name, count in counts.items():
+            remediated[name] = remediated.get(name, 0) + count
+    return dict(sorted(remediated.items())), files_rewritten
 
 
 def _manifest(context: PrivacyContext) -> dict[str, Any]:
@@ -1595,6 +1734,9 @@ def _manifest(context: PrivacyContext) -> dict[str, Any]:
         "file_summaries": sorted(
             stats.file_summaries,
             key=lambda item: (str(item.get("path", "")), str(item.get("action", ""))),
+        ),
+        "residual_remediations": dict(
+            sorted(stats.residual_remediations.items())
         ),
         "residual_findings": dict(sorted(stats.residual_findings.items())),
         "safe_to_archive": not bool(stats.residual_findings),
@@ -1663,6 +1805,7 @@ def render_privacy_report(manifest: dict[str, Any]) -> str:
     aliases = manifest.get("aliases_created") or {}
     redactions = manifest.get("redactions") or {}
     residual = manifest.get("residual_findings") or {}
+    remediations = manifest.get("residual_remediations") or {}
     lines.append("- Unique typed aliases created:")
     lines.extend(
         f"  - {key}: {value}" for key, value in aliases.items()
@@ -1674,6 +1817,12 @@ def render_privacy_report(manifest: dict[str, Any]) -> str:
         f"  - {key}: {value}" for key, value in redactions.items()
     )
     if not redactions:
+        lines.append("  - none")
+    lines.append("- Residual findings remediated before final verification:")
+    lines.extend(
+        f"  - {key}: {value}" for key, value in remediations.items()
+    )
+    if not remediations:
         lines.append("  - none")
     lines.append("- Residual high-confidence findings:")
     lines.extend(
@@ -1914,7 +2063,23 @@ def apply_privacy_to_collector_output(
             "[PRIVACY 3/4] Running mandatory residual scan for high-confidence "
             "secret and personal-data patterns."
         )
-    residual = _residual_scan(roots, context)
+    initial_residual, affected_paths = _residual_scan_details(roots, context)
+    residual = initial_residual
+    if initial_residual:
+        remediated, remediated_files = _remediate_residual_findings(
+            affected_paths, context
+        )
+        context.stats.residual_remediations = remediated
+        if progress:
+            remediated_summary = ", ".join(
+                f"{key}:{value}" for key, value in sorted(remediated.items())
+            )
+            progress(
+                "[PRIVACY 3/4] Residual hardening rewrote "
+                f"{remediated_files} file(s); remediated patterns: "
+                f"{remediated_summary or 'none'}. Re-running verification."
+            )
+        residual = _residual_scan(roots, context)
     context.stats.residual_findings = residual
     manifest = _manifest(context)
     manifest_text = json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
@@ -1925,12 +2090,20 @@ def apply_privacy_to_collector_output(
     log_dir.joinpath("privacy_report.txt").write_text(report_text, encoding="utf-8")
     _harden_permissions(roots)
     if progress:
+        residual_summary = ", ".join(
+            f"{key}:{value}" for key, value in sorted(residual.items())
+        )
         progress(
             "[PRIVACY 4/4] "
             + (
                 "PASS: no high-confidence residual findings; audit files are ready."
                 if not residual
-                else "BLOCKED: residual findings remain; customer ZIP creation is prohibited."
+                else (
+                    "BLOCKED: residual findings remain after remediation; customer ZIP "
+                    "creation is prohibited. Categories and counts (values withheld): "
+                    + residual_summary
+                    + "."
+                )
             )
         )
     if fail_closed and residual:
