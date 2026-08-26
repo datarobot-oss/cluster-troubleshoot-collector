@@ -1,0 +1,25 @@
+# Python and test artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local environments and editors
+.venv/
+venv/
+.idea/
+.vscode/
+.DS_Store
+
+# Customer-local configuration and privacy material
+.env
+.env.*
+!.env.example
+*.key
+customer-private-literals*.txt
+
+# Generated evidence and release artifacts
+troubleshooting-output/
+dist/
+build/
