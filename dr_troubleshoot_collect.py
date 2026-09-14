@@ -62,6 +62,7 @@ import re
 import shlex
 import shutil
 import signal
+import subprocess
 import sys
 import time
 from dataclasses import dataclass
@@ -89,6 +90,7 @@ from dr_troubleshoot_privacy import (
     load_or_create_privacy_key,
     load_redaction_literals,
 )
+import dr_troubleshoot_scheduler as scheduler
 
 
 MAX_LOG_SECONDS = 12 * 60 * 60
@@ -312,6 +314,16 @@ def parse_int_env(name: str, default: int) -> int:
         return int(value)
     except ValueError as exc:
         raise SystemExit(f"{name} must be an integer.") from exc
+
+
+def parse_float_env(name: str, default: float) -> float:
+    value = os.environ.get(name)
+    if value is None or value.strip() == "":
+        return default
+    try:
+        return float(value)
+    except ValueError as exc:
+        raise SystemExit(f"{name} must be a number.") from exc
 
 
 def duration_for_kubectl(seconds: int) -> str:
@@ -953,6 +965,7 @@ async def collect_log_task(
 
 
 def classify_previous_log_nonzero(stderr: str) -> str | None:
+    """Classify the normal absence of a prior container instance as non-fatal."""
     lowered = stderr.casefold()
     if "previous terminated container" in lowered and "not found" in lowered:
         return "SKIPPED"
@@ -1445,6 +1458,9 @@ def print_dry_run(args: argparse.Namespace) -> int:
         + (f"{args.log_limit_bytes} bytes" if args.log_limit_bytes else "unlimited")
     )
     print(f"- output directory: {args.output_dir}")
+    print(f"- artifact retention: {args.retain_hours:g}h")
+    print(f"- collector storage limit: {args.max_storage_gib:g} GiB")
+    print(f"- minimum free space: {args.min_free_gib:g} GiB")
     print(f"- parallel command limit: {args.parallel}")
     print(f"- status heartbeat interval: {args.status_interval}s")
     print(
@@ -1452,6 +1468,10 @@ def print_dry_run(args: argparse.Namespace) -> int:
         + ("quiet" if args.quiet else "verbose" if args.verbose else "compact")
     )
     print(f"- snapshots planned: {snapshots}")
+    print(
+        f"- optional cron cadence: every {args.schedule_hours}h; "
+        "one snapshot per scheduled invocation"
+    )
     print("- log analysis: not part of this collector; Support analyzes shared ZIPs separately")
     print(
         "- privacy: mode={0} network={1} policy={2} fail_closed={3}".format(
@@ -1574,6 +1594,11 @@ async def collect_snapshot(
     status_dir.mkdir(parents=True, exist_ok=True)
     log_dir.mkdir(parents=True, exist_ok=True)
     profiling_dir.mkdir(parents=True, exist_ok=True)
+    in_progress_marker = snapshot_dir / ".collection-in-progress"
+    in_progress_marker.write_text(
+        json.dumps({"pid": os.getpid(), "started_at": iso_now()}) + "\n",
+        encoding="utf-8",
+    )
     privacy_context = PrivacyContext(
         privacy_key,
         mode=args.privacy_mode,
@@ -1709,76 +1734,59 @@ async def collect_snapshot(
             f"collector log kept separately at {collector_log}"
         ),
     )
+    with contextlib.suppress(OSError):
+        in_progress_marker.unlink(missing_ok=True)
     return status_zip, logs_zip, collector_log
 
 
 def prune_old_outputs(output_dir: Path, retain_seconds: int) -> None:
-    cutoff = time.time() - retain_seconds
-    for path in output_dir.iterdir():
-        if not (
-            path.name.startswith("snapshot-")
-            or (path.name.startswith("dr-troubleshoot-") and path.suffix == ".zip")
-        ):
-            continue
-        try:
-            mtime = path.stat().st_mtime
-        except FileNotFoundError:
-            continue
-        if mtime >= cutoff:
-            continue
-        if path.is_dir():
-            shutil.rmtree(path)
-        else:
-            path.unlink()
-
-    collector_log_dir = output_dir / "collector-logs"
-    if not collector_log_dir.is_dir():
-        return
-    for path in collector_log_dir.iterdir():
-        if not (
-            path.is_file()
-            and path.name.startswith("dr-troubleshoot-")
-            and path.name.endswith("-collector.log")
-        ):
-            continue
-        try:
-            if path.stat().st_mtime < cutoff:
-                path.unlink()
-        except FileNotFoundError:
-            continue
+    scheduler.prune_collector_outputs(
+        output_dir,
+        retain_seconds=retain_seconds,
+        max_storage_bytes=0,
+    )
 
 
-def build_parser() -> argparse.ArgumentParser:
+def build_parser(*, use_environment_defaults: bool = True) -> argparse.ArgumentParser:
+    def env(name: str, default: str = "") -> str:
+        return os.environ.get(name, default) if use_environment_defaults else default
+
     parser = argparse.ArgumentParser(
         description="Collect parallel read-only Kubernetes/DataRobot troubleshooting snapshots."
     )
     parser.add_argument(
         "--namespace",
-        default=os.environ.get("DR_NAMESPACE", "dr-app"),
+        default=env("DR_NAMESPACE", "dr-app"),
         help="Application namespace. Defaults to DR_NAMESPACE or dr-app.",
     )
     parser.add_argument(
         "--core-namespace",
-        default=os.environ.get(
-            "DR_CORE_NAMESPACE", os.environ.get("DR_NAMESPACE", "dr-app")
-        ),
+        default=env("DR_CORE_NAMESPACE", env("DR_NAMESPACE", "dr-app")),
         help="Namespace used for kubectl cluster-info dump. Defaults to DR_CORE_NAMESPACE, DR_NAMESPACE, or dr-app.",
     )
     parser.add_argument(
         "--release",
-        default=os.environ.get("RELEASE_NAME", ""),
+        default=env("RELEASE_NAME", ""),
         help="Helm release name. If omitted, the newest release in --namespace is selected from helm list.",
     )
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=Path(os.environ.get("DR_TROUBLESHOOT_OUTPUT_DIR", "troubleshooting-output")),
-        help="Directory where snapshots and zip archives are written. Defaults to DR_TROUBLESHOOT_OUTPUT_DIR or troubleshooting-output.",
+        default=(
+            Path(env("DR_TROUBLESHOOT_OUTPUT_DIR"))
+            if env("DR_TROUBLESHOOT_OUTPUT_DIR").strip()
+            else scheduler.default_state_dir()
+        ),
+        help=(
+            "Directory where snapshots and zip archives are written. Defaults to "
+            "DR_TROUBLESHOOT_OUTPUT_DIR or the XDG user-state directory "
+            "(~/.local/state/datarobot/troubleshoot-collector)."
+        ),
     )
     parser.add_argument(
         "--since",
         type=parse_duration,
-        default=parse_duration(os.environ.get("DR_SINCE", "4h")),
+        default=parse_duration(env("DR_SINCE", "4h")),
         help="Log and event lookback window. Defaults to DR_SINCE or 4h. Values above 12h are clamped.",
     )
     parser.add_argument(
@@ -1802,13 +1810,90 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--retain-hours",
         type=float,
-        default=24.0,
-        help="Prune generated snapshots, ZIPs, and collector logs older than this many hours from output-dir. Default: 24.",
+        default=(
+            parse_float_env("DR_RETAIN_HOURS", scheduler.DEFAULT_RETAIN_HOURS)
+            if use_environment_defaults
+            else scheduler.DEFAULT_RETAIN_HOURS
+        ),
+        help=(
+            "Prune complete snapshot artifact sets older than this many hours. "
+            "Defaults to DR_RETAIN_HOURS or 72."
+        ),
+    )
+    parser.add_argument(
+        "--max-storage-gib",
+        type=float,
+        default=(
+            parse_float_env("DR_MAX_STORAGE_GIB", scheduler.DEFAULT_MAX_STORAGE_GIB)
+            if use_environment_defaults
+            else scheduler.DEFAULT_MAX_STORAGE_GIB
+        ),
+        help=(
+            "Maximum collector output storage in GiB; oldest artifact sets are "
+            "removed first. Use 0 to disable. Defaults to DR_MAX_STORAGE_GIB or 10."
+        ),
+    )
+    parser.add_argument(
+        "--min-free-gib",
+        type=float,
+        default=(
+            parse_float_env("DR_MIN_FREE_GIB", scheduler.DEFAULT_MIN_FREE_GIB)
+            if use_environment_defaults
+            else scheduler.DEFAULT_MIN_FREE_GIB
+        ),
+        help=(
+            "Minimum filesystem free space in GiB before collection. Use 0 to "
+            "disable. Defaults to DR_MIN_FREE_GIB or 2."
+        ),
     )
     parser.add_argument(
         "--no-prune",
         action="store_true",
         help="Disable pruning of old generated snapshots, ZIPs, and collector logs.",
+    )
+    scheduler_group = parser.add_mutually_exclusive_group()
+    scheduler_group.add_argument(
+        "--install-cron",
+        action="store_true",
+        help="Install or update this collector's marked user-crontab entry.",
+    )
+    scheduler_group.add_argument(
+        "--cron-status",
+        action="store_true",
+        help="Show this collector installation's managed crontab entry.",
+    )
+    scheduler_group.add_argument(
+        "--remove-cron",
+        action="store_true",
+        help="Remove only this collector installation's marked crontab entry.",
+    )
+    parser.add_argument(
+        "--schedule-hours",
+        type=int,
+        default=(
+            parse_int_env("DR_SCHEDULE_HOURS", scheduler.DEFAULT_SCHEDULE_HOURS)
+            if use_environment_defaults
+            else scheduler.DEFAULT_SCHEDULE_HOURS
+        ),
+        help=(
+            "Hours between scheduled snapshots. Supported values: 1, 2, 3, 4, "
+            "6, 8, 12, 24. Defaults to DR_SCHEDULE_HOURS or 3."
+        ),
+    )
+    parser.add_argument(
+        "--no-cron-prompt",
+        action="store_true",
+        help="Do not offer cron installation after the first successful interactive run.",
+    )
+    parser.add_argument(
+        "--scheduled-run",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--scheduled-config",
+        type=Path,
+        help=argparse.SUPPRESS,
     )
     parser.add_argument(
         "--dry-run",
@@ -1818,7 +1903,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--parallel",
         type=int,
-        default=parse_int_env("DR_PARALLEL", 8),
+        default=parse_int_env("DR_PARALLEL", 8) if use_environment_defaults else 8,
         help="Maximum parallel kubectl/helm commands. Defaults to DR_PARALLEL or 8.",
     )
     parser.add_argument(
@@ -1831,7 +1916,9 @@ def build_parser() -> argparse.ArgumentParser:
     output_group.add_argument(
         "--verbose",
         action="store_true",
-        default=parse_bool_env("DR_VERBOSE", False),
+        default=(
+            parse_bool_env("DR_VERBOSE", False) if use_environment_defaults else False
+        ),
         help=(
             "Print the complete command and privacy progress stream. The same detailed "
             "stream is always written to the separate collector log."
@@ -1872,7 +1959,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--log-limit-bytes",
         type=int,
-        default=parse_int_env("DR_LOG_LIMIT_BYTES", DEFAULT_LOG_LIMIT_BYTES),
+        default=(
+            parse_int_env("DR_LOG_LIMIT_BYTES", DEFAULT_LOG_LIMIT_BYTES)
+            if use_environment_defaults
+            else DEFAULT_LOG_LIMIT_BYTES
+        ),
         help=(
             "kubectl logs --limit-bytes value per container log command. "
             "Defaults to DR_LOG_LIMIT_BYTES or 52428800 (50 MiB). Use 0 for unlimited."
@@ -1881,7 +1972,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--privacy-mode",
         choices=SUPPORTED_PRIVACY_MODES,
-        default=os.environ.get("DR_PRIVACY_MODE", "strict").strip().lower(),
+        default=env("DR_PRIVACY_MODE", "strict").strip().lower(),
         help=(
             "Privacy processing before archive creation. strict keeps sanitized "
             "diagnostic signal excerpts; balanced keeps sanitized full log windows. "
@@ -1891,9 +1982,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--privacy-network",
         choices=SUPPORTED_NETWORK_PRIVACY_POLICIES,
-        default=os.environ.get(
-            "DR_PRIVACY_NETWORK", "pseudonymize"
-        ).strip().lower(),
+        default=env("DR_PRIVACY_NETWORK", "pseudonymize").strip().lower(),
         help=(
             "Network identifier handling. pseudonymize protects private and public "
             "IP addresses; retain-private keeps non-public addresses for subnet and "
@@ -1905,8 +1994,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--privacy-key-file",
         type=Path,
         default=(
-            Path(os.environ["DR_PRIVACY_KEY_FILE"])
-            if os.environ.get("DR_PRIVACY_KEY_FILE", "").strip()
+            Path(env("DR_PRIVACY_KEY_FILE"))
+            if env("DR_PRIVACY_KEY_FILE").strip()
             else None
         ),
         help=(
@@ -1919,8 +2008,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--privacy-redact-literals-file",
         type=Path,
         default=(
-            Path(os.environ["DR_PRIVACY_REDACT_LITERALS_FILE"])
-            if os.environ.get("DR_PRIVACY_REDACT_LITERALS_FILE", "").strip()
+            Path(env("DR_PRIVACY_REDACT_LITERALS_FILE"))
+            if env("DR_PRIVACY_REDACT_LITERALS_FILE").strip()
             else None
         ),
         help=(
@@ -1965,9 +2054,33 @@ def parse_extra_args_env() -> list[str]:
 
 
 def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = build_parser()
     cli_args = list(sys.argv[1:] if argv is None else argv)
-    return parser.parse_args([*parse_extra_args_env(), *cli_args])
+    ignore_environment_defaults = any(
+        flag in cli_args
+        for flag in ("--scheduled-run", "--cron-status", "--remove-cron")
+    )
+    parser = build_parser(use_environment_defaults=not ignore_environment_defaults)
+    scheduled_config_args: list[str] = []
+    if "--scheduled-config" in cli_args:
+        index = cli_args.index("--scheduled-config")
+        try:
+            config_path = Path(cli_args[index + 1]).expanduser().resolve()
+        except IndexError as exc:
+            raise SystemExit("--scheduled-config requires a path.") from exc
+        scheduled_config_args = scheduler.read_scheduled_arguments(config_path)
+    ignore_extra_args = ignore_environment_defaults
+    args = parser.parse_args(
+        [
+            *(scheduled_config_args if scheduled_config_args else []),
+            *([] if ignore_extra_args else parse_extra_args_env()),
+            *cli_args,
+        ]
+    )
+    if args.scheduled_run:
+        # Scheduled commands are intentionally quiet even if DR_VERBOSE is set
+        # in a reused .env file. Full details still go to the per-run log.
+        args.verbose = False
+    return args
 
 
 def load_configuration_environment() -> Path | None:
@@ -1981,8 +2094,286 @@ def load_configuration_environment() -> Path | None:
     return config_path.resolve() if loaded else None
 
 
+def is_scheduler_management(args: argparse.Namespace) -> bool:
+    return bool(args.install_cron or args.cron_status or args.remove_cron)
+
+
+def scheduler_command_args(
+    args: argparse.Namespace,
+    privacy_key_file: Path,
+) -> list[str]:
+    """Freeze the effective collection settings into the managed cron command."""
+    command_args = [
+        "--scheduled-run",
+        "--no-cron-prompt",
+        "--quiet",
+        "--namespace",
+        args.namespace,
+        "--core-namespace",
+        args.core_namespace,
+        "--output-dir",
+        str(args.output_dir),
+        "--since",
+        f"{args.since_seconds}s",
+        "--retain-hours",
+        str(args.retain_hours),
+        "--max-storage-gib",
+        str(args.max_storage_gib),
+        "--min-free-gib",
+        str(args.min_free_gib),
+        "--parallel",
+        str(args.parallel),
+        "--status-interval",
+        str(args.status_interval),
+        "--command-timeout",
+        str(args.command_timeout),
+        "--describe-timeout",
+        str(args.describe_timeout),
+        "--cluster-dump-timeout",
+        str(args.cluster_dump_timeout),
+        "--log-timeout",
+        str(args.log_timeout),
+        "--log-limit-bytes",
+        str(args.log_limit_bytes),
+        "--privacy-mode",
+        args.privacy_mode,
+        "--privacy-network",
+        args.privacy_network,
+        "--privacy-key-file",
+        str(privacy_key_file),
+        f"--grep={args.grep}",
+        f"--job-pod-pattern={args.job_pod_pattern}",
+        "--log-timestamps" if args.log_timestamps else "--no-log-timestamps",
+        "--include-previous" if args.include_previous else "--no-include-previous",
+    ]
+    if args.release:
+        command_args.extend(["--release", args.release])
+    if args.privacy_redact_literals_file:
+        command_args.extend(
+            [
+                "--privacy-redact-literals-file",
+                str(args.privacy_redact_literals_file),
+            ]
+        )
+    return command_args
+
+
+def current_kubernetes_context() -> str:
+    try:
+        result = subprocess.run(
+            ["kubectl", "config", "current-context"],
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=10,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return "<unavailable>"
+    return result.stdout.strip() if result.returncode == 0 else "<unavailable>"
+
+
+def kubernetes_config_path() -> Path:
+    configured = os.environ.get("KUBECONFIG", "").strip()
+    if configured:
+        # kubectl permits a path list. Display it verbatim instead of pretending
+        # that multiple entries resolve to one file.
+        return Path(configured).expanduser()
+    return Path.home() / ".kube" / "config"
+
+
+def install_scheduler(args: argparse.Namespace) -> bool:
+    wrapper_path = COLLECTOR_DIR / "run_troubleshoot_collector.sh"
+    privacy_key_file = (
+        args.privacy_key_file
+        if args.privacy_key_file is not None
+        else scheduler.managed_privacy_key_path(wrapper_path)
+    )
+    privacy_key_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with contextlib.suppress(OSError):
+        privacy_key_file.parent.chmod(0o700)
+    load_or_create_privacy_key(privacy_key_file)
+    run_config_path = scheduler.managed_run_config_path(wrapper_path)
+    scheduler.write_scheduled_arguments(
+        run_config_path,
+        scheduler_command_args(args, privacy_key_file),
+    )
+    log_dir = args.output_dir / "collector-logs"
+    log_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    block = scheduler.build_cron_block(
+        script_path=wrapper_path,
+        output_dir=args.output_dir,
+        command_args=[
+            "--scheduled-run",
+            "--scheduled-config",
+            str(run_config_path),
+        ],
+        schedule_hours=args.schedule_hours,
+    )
+    changed = scheduler.install_cron(block, wrapper_path)
+    scheduler.write_prompt_state(wrapper_path, "installed")
+    return changed
+
+
+def render_schedule_summary(args: argparse.Namespace) -> str:
+    wrapper_path = COLLECTOR_DIR / "run_troubleshoot_collector.sh"
+    privacy_key_file = (
+        args.privacy_key_file
+        if args.privacy_key_file is not None
+        else scheduler.managed_privacy_key_path(wrapper_path)
+    )
+    minute = scheduler.schedule_minute()
+    return "\n".join(
+        [
+            "Scheduled collection settings:",
+            f"- cadence: every {args.schedule_hours} hour(s), at minute {minute}",
+            "- invocation: one independent snapshot per cron run",
+            f"- retention: {args.retain_hours:g} hours",
+            f"- storage limit: {args.max_storage_gib:g} GiB",
+            f"- minimum free space: {args.min_free_gib:g} GiB",
+            f"- output: {args.output_dir}",
+            f"- Kubernetes context: {current_kubernetes_context()}",
+            f"- Kubernetes config: {kubernetes_config_path()}",
+            f"- stable local privacy key: {privacy_key_file}",
+            "- uploads/telemetry: none",
+        ]
+    )
+
+
+def manage_scheduler(args: argparse.Namespace) -> int:
+    wrapper_path = COLLECTOR_DIR / "run_troubleshoot_collector.sh"
+    if args.cron_status:
+        block = scheduler.installed_cron_block(wrapper_path)
+        if block is None:
+            print("Scheduled collection is not installed for this collector copy.")
+        else:
+            print("Scheduled collection is installed:\n")
+            print(block)
+            run_config_path = scheduler.managed_run_config_path(wrapper_path)
+            arguments = scheduler.read_scheduled_arguments(run_config_path)
+            print(f"\nEffective scheduled settings: {run_config_path}")
+            print(shlex.join(arguments))
+        return 0
+    if args.remove_cron:
+        removed = scheduler.remove_cron(wrapper_path)
+        if removed:
+            print("Removed this collector's managed cron entry.")
+            print("Existing snapshots and the local privacy key were preserved.")
+        else:
+            print("No managed cron entry was installed for this collector copy.")
+        return 0
+
+    print(render_schedule_summary(args))
+    changed = install_scheduler(args)
+    print(
+        "Installed the managed cron entry."
+        if changed
+        else "The managed cron entry is already up to date."
+    )
+    print("Check it with: ./run_troubleshoot_collector.sh --cron-status")
+    return 0
+
+
+def maybe_offer_scheduler(args: argparse.Namespace) -> None:
+    """Offer scheduling once, only after a successful interactive manual run."""
+    wrapper_path = COLLECTOR_DIR / "run_troubleshoot_collector.sh"
+    if (
+        args.no_cron_prompt
+        or args.dry_run
+        or args.scheduled_run
+        or is_scheduler_management(args)
+        or scheduler.prompt_was_answered(wrapper_path)
+        or not sys.stdin.isatty()
+        or not sys.stdout.isatty()
+    ):
+        return
+
+    print("\nKeep collecting snapshots automatically?")
+    print(render_schedule_summary(args))
+    print(
+        "The installer adds one clearly marked block to your user crontab and "
+        "does not modify unrelated cron entries."
+    )
+    answer = input("Install this schedule now? [y/N] ").strip().lower()
+    if answer in {"y", "yes"}:
+        install_scheduler(args)
+        print("Scheduled collection installed.")
+        print("Remove it later with: ./run_troubleshoot_collector.sh --remove-cron")
+    else:
+        scheduler.write_prompt_state(wrapper_path, "declined")
+        print(
+            "Schedule not installed. You can install it later with: "
+            "./run_troubleshoot_collector.sh --install-cron"
+        )
+
+
+def gib_to_bytes(value: float) -> int:
+    return int(value * 1024 * 1024 * 1024)
+
+
+def enforce_storage_policy(
+    args: argparse.Namespace,
+    *,
+    protected_stamps: Sequence[str] = (),
+    before_collection: bool,
+) -> None:
+    if args.no_prune:
+        free_bytes = shutil.disk_usage(args.output_dir).free
+        minimum = gib_to_bytes(args.min_free_gib)
+        if before_collection and minimum > 0 and free_bytes < minimum:
+            raise SystemExit(
+                "Insufficient free space for collection while --no-prune is active: "
+                f"{free_bytes / (1024 ** 3):.2f} GiB free; "
+                f"{args.min_free_gib:g} GiB required."
+            )
+        return
+
+    report = scheduler.prune_collector_outputs(
+        args.output_dir,
+        retain_seconds=int(args.retain_hours * 3600),
+        max_storage_bytes=gib_to_bytes(args.max_storage_gib),
+        min_free_bytes=gib_to_bytes(args.min_free_gib),
+        protected_stamps=protected_stamps,
+    )
+    if report.removed_sets and not args.quiet:
+        print(
+            "Storage lifecycle removed old snapshot set(s): "
+            + ", ".join(report.removed_sets),
+            flush=True,
+        )
+    minimum = gib_to_bytes(args.min_free_gib)
+    maximum = gib_to_bytes(args.max_storage_gib)
+    problems: list[str] = []
+    if minimum > 0 and report.free_bytes < minimum:
+        problems.append(
+            f"only {report.free_bytes / (1024 ** 3):.2f} GiB is free "
+            f"({args.min_free_gib:g} GiB required)"
+        )
+    if maximum > 0 and report.remaining_bytes > maximum:
+        problems.append(
+            f"collector output uses {report.remaining_bytes / (1024 ** 3):.2f} GiB "
+            f"({args.max_storage_gib:g} GiB limit)"
+        )
+    if not problems:
+        return
+    message = "Storage safety threshold could not be met: " + "; ".join(problems) + "."
+    if before_collection:
+        raise SystemExit(message)
+    print("WARNING: " + message, file=sys.stderr, flush=True)
+
+
 def validate_args(args: argparse.Namespace) -> None:
-    if not args.dry_run and shutil.which("kubectl") is None:
+    if args.dry_run and is_scheduler_management(args):
+        raise SystemExit(
+            "--dry-run cannot be combined with --install-cron, --cron-status, or --remove-cron."
+        )
+    if args.scheduled_config is not None and not args.scheduled_run:
+        raise SystemExit("--scheduled-config is valid only for a managed scheduled run.")
+    if (
+        not args.dry_run
+        and not args.cron_status
+        and not args.remove_cron
+        and shutil.which("kubectl") is None
+    ):
         raise SystemExit("kubectl was not found on PATH.")
 
     if args.since > MAX_LOG_SECONDS:
@@ -2007,6 +2398,16 @@ def validate_args(args: argparse.Namespace) -> None:
         raise SystemExit("--duration requires --snapshot-interval.")
     if args.log_limit_bytes < 0:
         raise SystemExit("--log-limit-bytes cannot be negative.")
+    if args.retain_hours < 0:
+        raise SystemExit("--retain-hours cannot be negative.")
+    if args.max_storage_gib < 0:
+        raise SystemExit("--max-storage-gib cannot be negative.")
+    if args.min_free_gib < 0:
+        raise SystemExit("--min-free-gib cannot be negative.")
+    if args.schedule_hours not in {1, 2, 3, 4, 6, 8, 12, 24}:
+        raise SystemExit(
+            "--schedule-hours must be one of 1, 2, 3, 4, 6, 8, 12, or 24."
+        )
     if args.privacy_mode not in SUPPORTED_PRIVACY_MODES:
         raise SystemExit(
             "DR_PRIVACY_MODE/--privacy-mode must be one of: "
@@ -2029,25 +2430,18 @@ def validate_args(args: argparse.Namespace) -> None:
     if args.privacy_key_file is not None:
         args.privacy_key_file = args.privacy_key_file.expanduser().resolve()
     args.output_dir = args.output_dir.expanduser().resolve()
-    if not args.dry_run:
-        args.output_dir.mkdir(parents=True, exist_ok=True)
+    if not args.dry_run and not args.cron_status and not args.remove_cron:
+        args.output_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
 
 
-async def run(args: argparse.Namespace) -> int:
-    validate_args(args)
-    if args.dry_run:
-        print(render_privacy_startup_notice(args), flush=True)
-        return print_dry_run(args)
-
+async def run_collection(args: argparse.Namespace) -> int:
     if not args.quiet and not args.verbose:
         print(render_compact_startup_notice(args), flush=True)
 
     planned_snapshots = snapshot_count(args)
     privacy_key = load_or_create_privacy_key(args.privacy_key_file)
     privacy_literals = load_redaction_literals(args.privacy_redact_literals_file)
-
-    if not args.no_prune and args.retain_hours > 0:
-        prune_old_outputs(args.output_dir, int(args.retain_hours * 3600))
+    enforce_storage_policy(args, before_collection=True)
 
     status_zip = None
     logs_zip = None
@@ -2059,6 +2453,14 @@ async def run(args: argparse.Namespace) -> int:
             index,
             privacy_key,
             privacy_literals,
+        )
+        stamp = status_zip.name[
+            len("dr-troubleshoot-") : -len("-status-configs.zip")
+        ]
+        enforce_storage_policy(
+            args,
+            protected_stamps=(stamp,),
+            before_collection=False,
         )
         if index >= planned_snapshots:
             break
@@ -2079,12 +2481,40 @@ async def run(args: argparse.Namespace) -> int:
             print(f"Combined logs archive: {logs_zip}")
         if collector_log:
             print(f"Collector log (separate, not archived): {collector_log}")
+    maybe_offer_scheduler(args)
     return 0
+
+
+async def run(args: argparse.Namespace) -> int:
+    validate_args(args)
+    if is_scheduler_management(args):
+        return manage_scheduler(args)
+    if args.dry_run:
+        print(render_privacy_startup_notice(args), flush=True)
+        return print_dry_run(args)
+    if not args.scheduled_run:
+        return await run_collection(args)
+
+    try:
+        with scheduler.scheduled_run_lock(args.output_dir):
+            scheduler.rotate_scheduler_log(args.output_dir)
+            return await run_collection(args)
+    except scheduler.ScheduledRunAlreadyActive as exc:
+        print(f"Scheduled collection skipped: {exc}", file=sys.stderr)
+        return 0
 
 
 def main() -> int:
     try:
-        config_path = load_configuration_environment()
+        os.umask(0o077)
+        direct_cli = set(sys.argv[1:])
+        config_path = (
+            None
+            if direct_cli.intersection(
+                {"--scheduled-run", "--cron-status", "--remove-cron"}
+            )
+            else load_configuration_environment()
+        )
         args = parse_arguments()
         if config_path and args.verbose:
             print(f"Loaded supported collector settings from {config_path}", flush=True)
@@ -2098,6 +2528,9 @@ def main() -> int:
     except PrivacyError as exc:
         print(str(exc), file=sys.stderr)
         return 3
+    except scheduler.SchedulerError as exc:
+        print(f"Scheduler error: {exc}", file=sys.stderr)
+        return 5
     except KeyboardInterrupt:
         print("\nInterrupted.", file=sys.stderr)
         return 130

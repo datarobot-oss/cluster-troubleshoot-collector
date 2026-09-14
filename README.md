@@ -68,6 +68,10 @@ Defaults:
 - Maximum log/event lookback: `12h`
 - Maximum bytes per current/previous container-log request: `50 MiB` (most recent bytes)
 - Parallel command limit: `8`
+- Output: `${XDG_STATE_HOME:-$HOME/.local/state}/datarobot/troubleshoot-collector/`
+- Generated artifact retention: `72h`
+- Collector output limit: `10 GiB`
+- Minimum free filesystem space before collection: `2 GiB`
 - Helm release: auto-detect newest release in namespace
 - Privacy mode: `strict`
 - Network privacy: `pseudonymize`
@@ -128,15 +132,23 @@ By default, `kubectl logs --timestamps` adds Kubernetes RFC3339 timestamps. Use 
 Default output directory:
 
 ```text
-troubleshooting-output/
+${XDG_STATE_HOME:-$HOME/.local/state}/datarobot/troubleshoot-collector/
 ```
+
+This owner-local state directory keeps generated data out of the unpacked
+collector, source checkout, and current working directory. Set
+`DR_TROUBLESHOOT_OUTPUT_DIR` or use `--output-dir` only when a different
+customer-controlled filesystem is required. The wrapper applies `umask 077`,
+so newly created collector files are accessible only to the current user by
+default.
 
 Each run creates one snapshot folder and two customer-facing zip archives:
 
 ```text
-troubleshooting-output/
+<state-dir>/
   collector-logs/
     dr-troubleshoot-YYYYMMDDTHHMMSSZ-collector.log
+    scheduler.log
   snapshot-YYYYMMDDTHHMMSSZ/
     statuses-configs/
       privacy_manifest.json
@@ -188,10 +200,14 @@ Useful settings:
 DR_NAMESPACE=dr-app
 DR_CORE_NAMESPACE=dr-app
 RELEASE_NAME=
-DR_TROUBLESHOOT_OUTPUT_DIR=troubleshooting-output
+DR_TROUBLESHOOT_OUTPUT_DIR=
 DR_SINCE=4h
 DR_LOG_LIMIT_BYTES=52428800
 DR_PARALLEL=8
+DR_SCHEDULE_HOURS=3
+DR_RETAIN_HOURS=72
+DR_MAX_STORAGE_GIB=10
+DR_MIN_FREE_GIB=2
 DR_VERBOSE=false
 DR_PRIVACY_MODE=strict
 DR_PRIVACY_NETWORK=pseudonymize
@@ -228,10 +244,67 @@ Leave `RELEASE_NAME` empty to select the newest Helm release from:
 helm list -n <namespace> --date --reverse -o json
 ```
 
-Collect repeated snapshots:
+## Scheduled Collection
+
+After the first successful run in an interactive terminal, the collector offers
+to install a user-level cron schedule. The safe default is one independent
+snapshot every three hours. Because each snapshot looks back four hours, adjacent
+runs overlap by one hour and are less likely to miss evidence around a boundary.
+The prompt defaults to **No**, appears only once, and is never shown for dry runs,
+non-interactive/CI executions, or scheduled executions.
+
+Manage the schedule explicitly:
 
 ```bash
-DR_EXTRA_ARGS="--duration 24h --snapshot-interval 1h --max-snapshots 24"
+./run_troubleshoot_collector.sh --install-cron
+./run_troubleshoot_collector.sh --cron-status
+./run_troubleshoot_collector.sh --remove-cron
+```
+
+Use `--no-cron-prompt` to suppress the first-run offer. Use
+`--schedule-hours 6` (supported: `1`, `2`, `3`, `4`, `6`, `8`, `12`, `24`)
+with `--install-cron` to choose another cadence.
+
+The installer:
+
+- shows the cadence, retention, disk limits, output path, Kubernetes context,
+  kubeconfig path, and privacy-key path before changing the crontab;
+- adds or updates only an installation-specific marked block and preserves all
+  unrelated crontab content;
+- uses absolute paths, a minimal `PATH` containing the currently resolved
+  Python/`kubectl`/`helm` locations, optional `PYTHON_BIN`, optional
+  `KUBECONFIG`;
+- spreads hosts across minutes 5–54 to avoid a fleet-wide burst;
+- uses an owner-only advisory lock so overlapping scheduled runs are skipped;
+- reuses an owner-only local privacy key so aliases remain comparable across
+  scheduled snapshots; the key is never archived;
+- appends scheduler startup/errors to `<state-dir>/collector-logs/scheduler.log`
+  and bounds that log to approximately 2 MiB.
+
+The installed command stores the effective collection settings in an owner-only
+`scheduled-run.json` under the user's XDG config directory. The cron line stays
+short for portable cron implementations and deliberately ignores
+`DR_EXTRA_ARGS`, ensuring that a foreground `--duration` configuration cannot
+turn one cron invocation into a long-lived process. `--cron-status` shows both
+the managed block and effective arguments. Re-run `--install-cron` after
+changing collection settings to refresh them.
+
+Removing cron preserves collected snapshots and the local privacy key. The
+schedule runs locally and does not upload data or invoke an analyzer.
+Keep the collector at the same absolute path while cron is installed; remove
+the old entry before moving or replacing that directory, then install from the
+new copy.
+
+By default, complete snapshot sets older than 72 hours are deleted together.
+Older sets may also be removed sooner to keep collector output below 10 GiB or
+to restore 2 GiB of free filesystem space. The just-created snapshot is protected
+from size pruning. Override these safeguards with `--retain-hours`,
+`--max-storage-gib`, and `--min-free-gib` (or their documented `.env` keys).
+
+For a bounded foreground session instead of cron:
+
+```bash
+DR_EXTRA_ARGS="--duration 12h --snapshot-interval 1h --max-snapshots 12"
 ./run_troubleshoot_collector.sh
 ```
 
@@ -265,6 +338,7 @@ Publish those files through the approved DataRobot OSS release process.
 - `dr_troubleshoot_collect.py`: read-only collection logic
 - `dr_troubleshoot_common.py`: safe configuration parsing and shared stdlib helpers
 - `dr_troubleshoot_privacy.py`: stdlib-only schema-aware privacy processing, log signal reduction, and residual scan
+- `dr_troubleshoot_scheduler.py`: user-cron ownership, overlap locking, and storage lifecycle safeguards
 - `.env.example`: optional configuration template
 - `requirements.txt`: documents that no external packages are required
 - `COMMANDS.md`: support-command mapping

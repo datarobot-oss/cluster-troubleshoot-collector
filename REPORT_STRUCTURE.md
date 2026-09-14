@@ -27,9 +27,11 @@ dr-troubleshoot-20260428T073948Z-combined-logs.zip
 ## Top-Level Output Layout
 
 ```text
-troubleshooting-output/
+${XDG_STATE_HOME:-$HOME/.local/state}/datarobot/troubleshoot-collector/
   collector-logs/
     dr-troubleshoot-YYYYMMDDTHHMMSSZ-collector.log
+    scheduler.log
+  .scheduled-run.lock
   snapshot-YYYYMMDDTHHMMSSZ/
     statuses-configs/
     combined-logs/
@@ -39,6 +41,16 @@ troubleshooting-output/
   dr-troubleshoot-YYYYMMDDTHHMMSSZ-status-configs.zip
   dr-troubleshoot-YYYYMMDDTHHMMSSZ-combined-logs.zip
 ```
+
+`scheduler.log` and `.scheduled-run.lock` exist only after scheduled collection
+is used. They stay local and are never included in an evidence archive. A
+transient `.collection-in-progress` marker protects an active snapshot from
+lifecycle cleanup and is removed after successful archive creation.
+
+The lifecycle manager removes all files belonging to an expired timestamp as a
+set: the snapshot folder, both evidence ZIPs, and the separate collector log.
+The default policy retains 72 hours, caps the output root at 10 GiB, and requires
+2 GiB of free filesystem space before collection.
 
 ## Status/Config Archive
 

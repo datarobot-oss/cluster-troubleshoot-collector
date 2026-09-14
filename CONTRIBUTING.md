@@ -9,6 +9,7 @@ Thank you for helping improve the DataRobot Troubleshooting Collector.
 3. Keep collection read-only. Only `kubectl` and optional `helm` collection commands belong in this repository; remediation commands must remain manual.
 4. Update `README.md`, `CUSTOMER_GUIDE.md`, `COMMANDS.md`, and `REPORT_STRUCTURE.md` when behavior or the privacy policy changes.
 5. Add or update tests for behavior changes.
+6. Keep scheduler tests hermetic: mock the `crontab` subprocess and never alter a contributor's real crontab. Preserve installation-specific markers, short cron commands, owner-only scheduler files, overlap locking, and whole-artifact-set pruning.
 
 Run the local verification suite:
 

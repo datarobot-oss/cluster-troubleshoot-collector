@@ -8,6 +8,7 @@ BUNDLE_FILES := \
 	dr_troubleshoot_collect.py \
 	dr_troubleshoot_common.py \
 	dr_troubleshoot_privacy.py \
+	dr_troubleshoot_scheduler.py \
 	run_troubleshoot_collector.sh \
 	.env.example \
 	requirements.txt \
@@ -24,7 +25,7 @@ all: test bundle
 
 test:
 	chmod +x run_troubleshoot_collector.sh
-	python3 -m py_compile dr_troubleshoot_collect.py dr_troubleshoot_common.py dr_troubleshoot_privacy.py scripts/build_bundle.py
+	python3 -m py_compile dr_troubleshoot_collect.py dr_troubleshoot_common.py dr_troubleshoot_privacy.py dr_troubleshoot_scheduler.py scripts/build_bundle.py
 	python3 -m unittest discover -s tests -p 'test_*.py'
 	python3 dr_troubleshoot_collect.py --dry-run
 	./run_troubleshoot_collector.sh --dry-run

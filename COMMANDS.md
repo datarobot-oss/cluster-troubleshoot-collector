@@ -7,6 +7,25 @@ Default customer output:
 - `*-status-configs.zip`
 - `*-combined-logs.zip`
 
+The default output root is
+`${XDG_STATE_HOME:-$HOME/.local/state}/datarobot/troubleshoot-collector/`.
+Generated snapshot sets are retained for 72 hours and are also bounded by the
+documented storage/free-space safeguards.
+
+## Scheduler Management
+
+| Operator need | Command |
+| --- | --- |
+| Install or idempotently update the default three-hour schedule | `./run_troubleshoot_collector.sh --install-cron` |
+| Inspect the exact managed crontab block | `./run_troubleshoot_collector.sh --cron-status` |
+| Remove only this collector copy's managed block | `./run_troubleshoot_collector.sh --remove-cron` |
+| Suppress the one-time first-run offer | `./run_troubleshoot_collector.sh --no-cron-prompt` |
+| Install a six-hour schedule | `./run_troubleshoot_collector.sh --install-cron --schedule-hours 6` |
+
+Cron runs one read-only snapshot per invocation. The internal `--scheduled-run`
+flag enables overlap locking and log maintenance; it is managed by the installer
+and is not intended for normal operator use.
+
 The script is collect-only. Commands are launched directly without a shell; only `kubectl` and `helm` are allowlisted. A runtime safety guard refuses restart, delete, login/`exec`, follow-log, apply, patch, scale, create, edit, and Helm mutating commands before they can run.
 
 Each evidence archive includes `privacy_report.txt` for customer-readable protection details and per-file counts, and `privacy_manifest.json` for machine-readable verification of the privacy policy and residual scan. Neither privacy audit contains source values. Collector execution diagnostics are written to a separate privacy-processed `collector-logs/*-collector.log` file and are never added to an evidence ZIP. Profiling summaries also stay local. The logs archive includes plain per-container `.log` files under `container-logs/` for normal `grep`, `awk`, `less`, and `find` workflows. In default strict mode, these files contain sanitized diagnostic-signal excerpts rather than full raw logs.
@@ -47,6 +66,7 @@ Each evidence archive includes `privacy_report.txt` for customer-readable protec
 | Support need | Local file |
 | --- | --- |
 | Review collector commands, failures, and timeouts | `collector-logs/dr-troubleshoot-<timestamp>-collector.log` |
+| Review cron startup or preflight failures | `collector-logs/scheduler.log` |
 | Review collector profiling | `snapshot-*/profiling/all-commands/profiling_summary.txt`, `snapshot-*/profiling/all-commands/profiling_summary.json` |
 | Review log profiling | `snapshot-*/profiling/logs/profiling_summary.txt`, `snapshot-*/profiling/logs/profiling_summary.json` |
 
