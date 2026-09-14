@@ -184,6 +184,11 @@ Privacy processing is deterministic within its key scope, but typed aliases are 
 
 ## Local Snapshot Profiling
 
+When a context is selected (always for scheduled runs), recorded command lines
+include the explicit `--context` or `--kube-context` argument used for collection.
+The scheduled context and pruning preference can also be inspected locally with
+`--cron-status`.
+
 Profiling is local-only and not included in zip archives. It is still passed through the same privacy processor so the local snapshot does not retain unsanitized command metadata:
 
 ```text

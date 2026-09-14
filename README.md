@@ -261,6 +261,13 @@ Manage the schedule explicitly:
 ./run_troubleshoot_collector.sh --remove-cron
 ```
 
+Installation pins the selected Kubernetes context for both `kubectl` and Helm.
+Use `--install-cron --context production` to choose it explicitly; otherwise
+the current kubeconfig context is captured. Later `kubectl config use-context`
+changes do not redirect the scheduled collector to another cluster. Installation
+stops if no context can be determined. After upgrading an older scheduled config
+without a pinned context, run `--install-cron` again before the next collection.
+
 Use `--no-cron-prompt` to suppress the first-run offer. Use
 `--schedule-hours 6` (supported: `1`, `2`, `3`, `4`, `6`, `8`, `12`, `24`)
 with `--install-cron` to choose another cadence.
@@ -279,7 +286,8 @@ The installer:
 - reuses an owner-only local privacy key so aliases remain comparable across
   scheduled snapshots; the key is never archived;
 - appends scheduler startup/errors to `<state-dir>/collector-logs/scheduler.log`
-  and bounds that log to approximately 2 MiB.
+  and bounds that log to approximately 2 MiB; a missing log directory is recreated
+  with owner-only permissions before the command starts.
 
 The installed command stores the effective collection settings in an owner-only
 `scheduled-run.json` under the user's XDG config directory. The cron line stays
@@ -288,6 +296,11 @@ short for portable cron implementations and deliberately ignores
 turn one cron invocation into a long-lived process. `--cron-status` shows both
 the managed block and effective arguments. Re-run `--install-cron` after
 changing collection settings to refresh them.
+
+`--no-prune` is preserved when installing the schedule, so scheduled runs retain
+the same prohibition on automatic deletion as the manual invocation. The
+minimum-free-space check still applies. A user-supplied privacy-key path does not
+change permissions on its existing parent directory.
 
 Removing cron preserves collected snapshots and the local privacy key. The
 schedule runs locally and does not upload data or invoke an analyzer.

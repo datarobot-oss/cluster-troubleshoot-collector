@@ -222,6 +222,7 @@ def build_cron_block(
             "# Managed by run_troubleshoot_collector.sh; edit with its scheduler commands.",
             (
                 f"{schedule_minute(hostname)} {hour_field} * * * "
+                f"umask 077; /bin/mkdir -p {_safe_cron_value(str(log_path.parent))} && "
                 f"{rendered_command} >> {_safe_cron_value(str(log_path))} 2>&1"
             ),
             end,

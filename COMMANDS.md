@@ -70,6 +70,13 @@ Each evidence archive includes `privacy_report.txt` for customer-readable protec
 | Review collector profiling | `snapshot-*/profiling/all-commands/profiling_summary.txt`, `snapshot-*/profiling/all-commands/profiling_summary.json` |
 | Review log profiling | `snapshot-*/profiling/logs/profiling_summary.txt`, `snapshot-*/profiling/logs/profiling_summary.json` |
 
+## Collection Context
+
+`--context NAME` applies the selected Kubernetes context to every collected
+command (`kubectl --context=NAME`, `helm --kube-context=NAME`). Cron installation
+stores that choice so later changes to kubeconfig's current context do not
+redirect scheduled collection. `--no-prune` is also retained in scheduled settings.
+
 ## Manual Only
 
 These commands are intentionally left out of automation:

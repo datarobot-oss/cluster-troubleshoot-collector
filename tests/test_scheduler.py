@@ -315,7 +315,10 @@ class CollectorSchedulerIntegrationTests(unittest.TestCase):
     def test_generated_scheduled_arguments_round_trip_through_public_parser(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             source = collector.parse_arguments(
-                ["--dry-run", "--output-dir", temp_dir, "--namespace", "dr-prod"]
+                [
+                    "--dry-run", "--output-dir", temp_dir, "--namespace", "dr-prod",
+                    "--context", "production",
+                ]
             )
             collector.validate_args(source)
             generated = collector.scheduler_command_args(
@@ -348,7 +351,10 @@ class CollectorSchedulerIntegrationTests(unittest.TestCase):
             collector_dir = root / "collector"
             collector_dir.mkdir()
             args = collector.parse_arguments(
-                ["--dry-run", "--output-dir", str(root / "output")]
+                [
+                    "--dry-run", "--output-dir", str(root / "output"),
+                    "--context", "production",
+                ]
             )
             collector.validate_args(args)
             with (

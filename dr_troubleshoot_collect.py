@@ -356,7 +356,9 @@ def quote(value: str | Path) -> str:
     return shlex.quote(str(value))
 
 
-def collect_only_command_argv(name: str, command: str) -> list[str]:
+def collect_only_command_argv(
+    name: str, command: str, *, kube_context: str | None = None
+) -> list[str]:
     try:
         argv = shlex.split(command)
     except ValueError as exc:
@@ -373,6 +375,11 @@ def collect_only_command_argv(name: str, command: str) -> list[str]:
             raise UnsafeCommandError(
                 f"Refusing to run non-collection command {name!r}: {command}"
             )
+    if kube_context:
+        # Validate the command before adding flags, and keep the context one argv
+        # token so it cannot alter the command or introduce shell syntax.
+        flag = "--context" if argv[0] == "kubectl" else "--kube-context"
+        argv.append(f"{flag}={kube_context}")
     return argv
 
 
@@ -404,8 +411,12 @@ async def run_command(
     timeout_seconds: int,
     reporter: ProgressReporter | None,
     nonzero_event_classifier: Callable[[str], str | None] | None = None,
+    *,
+    kube_context: str | None = None,
 ) -> CommandResult:
-    argv = collect_only_command_argv(name, command)
+    argv = collect_only_command_argv(name, command, kube_context=kube_context)
+    if kube_context:
+        command = shlex.join(argv)
     started = dt.datetime.now(dt.timezone.utc)
     started_monotonic = time.monotonic()
     if reporter:
@@ -532,10 +543,13 @@ async def collect_command(
     output_dir: Path,
     semaphore: asyncio.Semaphore,
     reporter: ProgressReporter,
+    *,
+    kube_context: str | None = None,
 ) -> CommandResult:
     async with semaphore:
         result = await run_command(
-            spec.name, spec.command, spec.timeout_seconds, reporter
+            spec.name, spec.command, spec.timeout_seconds, reporter,
+            kube_context=kube_context,
         )
     write_command_file(output_dir / f"{safe_name(spec.name)}.txt", result)
     return result
@@ -708,7 +722,8 @@ async def collect_helm_release_details(
     if helm_available:
         async with semaphore:
             list_result = await run_command(
-                "helm_list_namespace", list_command, args.command_timeout, reporter
+                "helm_list_namespace", list_command, args.command_timeout, reporter,
+                kube_context=args.context,
             )
     else:
         timestamp = iso_now()
@@ -763,7 +778,9 @@ async def collect_helm_release_details(
         ("helm_get_values_release", f"helm get values {release} -n {namespace} -o json"),
     ]:
         async with semaphore:
-            result = await run_command(name, command, args.command_timeout, reporter)
+            result = await run_command(
+                name, command, args.command_timeout, reporter, kube_context=args.context
+            )
         write_command_file(status_dir / f"{safe_name(name)}.txt", result)
         results.append(result)
 
@@ -780,7 +797,8 @@ async def collect_filtered_events(
     command = f"kubectl get events -n {namespace} -o json"
     async with semaphore:
         result = await run_command(
-            "events_namespace_since_json", command, args.command_timeout, reporter
+            "events_namespace_since_json", command, args.command_timeout, reporter,
+            kube_context=args.context,
         )
     write_command_file(status_dir / "events_namespace_raw_json.txt", result)
 
@@ -844,11 +862,14 @@ async def load_pods(
     timeout_seconds: int,
     semaphore: asyncio.Semaphore,
     reporter: ProgressReporter,
+    *,
+    kube_context: str | None = None,
 ) -> tuple[list[dict], CommandResult]:
     command = f"kubectl get pods -n {quote(namespace)} -o json"
     async with semaphore:
         result = await run_command(
-            "load_pods_for_logs", command, timeout_seconds, reporter
+            "load_pods_for_logs", command, timeout_seconds, reporter,
+            kube_context=kube_context,
         )
     if result.returncode != 0:
         return [], result
@@ -950,6 +971,8 @@ async def collect_log_task(
     timeout_seconds: int,
     semaphore: asyncio.Semaphore,
     reporter: ProgressReporter,
+    *,
+    kube_context: str | None = None,
 ) -> tuple[LogTask, CommandResult]:
     async with semaphore:
         result = await run_command(
@@ -960,6 +983,7 @@ async def collect_log_task(
             nonzero_event_classifier=(
                 classify_previous_log_nonzero if task.mode == "previous" else None
             ),
+            kube_context=kube_context,
         )
     return task, result
 
@@ -1102,7 +1126,8 @@ async def collect_logs(
     reporter: ProgressReporter,
 ) -> list[CommandResult]:
     pods, pod_load_result = await load_pods(
-        args.namespace, args.command_timeout, semaphore, reporter
+        args.namespace, args.command_timeout, semaphore, reporter,
+        kube_context=args.context,
     )
     write_command_file(log_dir / "pods_for_log_collection_json.txt", pod_load_result)
     tasks = build_log_tasks(args, pods)
@@ -1113,7 +1138,9 @@ async def collect_logs(
     )
     results = await asyncio.gather(
         *[
-            collect_log_task(task, args.log_timeout, semaphore, reporter)
+            collect_log_task(
+                task, args.log_timeout, semaphore, reporter, kube_context=args.context
+            )
             for task in tasks
         ]
     )
@@ -1303,12 +1330,19 @@ def log_command_templates(args: argparse.Namespace) -> list[tuple[str, str]]:
     return templates
 
 
-def print_command_plan(title: str, commands: list[CommandSpec]) -> None:
+def print_command_plan(
+    title: str, commands: list[CommandSpec], *, kube_context: str | None = None
+) -> None:
     print(f"\n{title}")
     for index, spec in enumerate(commands, 1):
         print(f"{index:>2}. {spec.name}")
         print(f"    timeout: {spec.timeout_seconds}s")
-        print(f"    command: {spec.command}")
+        command = spec.command
+        if kube_context:
+            command = shlex.join(
+                collect_only_command_argv(spec.name, command, kube_context=kube_context)
+            )
+        print(f"    command: {command}")
 
 
 def render_privacy_startup_notice(args: argparse.Namespace) -> str:
@@ -1446,6 +1480,7 @@ def print_dry_run(args: argparse.Namespace) -> int:
     print("No kubectl or helm commands will be executed.")
     print("")
     print("Snapshot plan:")
+    print(f"- Kubernetes context: {args.context or 'current kubeconfig context'}")
     print(f"- namespace: {args.namespace}")
     print(f"- core namespace: {args.core_namespace}")
     print(
@@ -1505,13 +1540,22 @@ def print_dry_run(args: argparse.Namespace) -> int:
     print("- collect-only mode")
     print("- refuses restart, delete, exec/login, follow-log, apply, patch, scale, and mutating Helm commands")
 
-    print_command_plan("Status/config commands:", commands_with_event_filter)
-    print_command_plan("Helm release discovery and values:", helm_plan_commands(args))
+    print_command_plan(
+        "Status/config commands:", commands_with_event_filter, kube_context=args.context
+    )
+    print_command_plan(
+        "Helm release discovery and values:", helm_plan_commands(args),
+        kube_context=args.context,
+    )
     if not args.release:
         print("    note: <detected-latest-release> is selected from helm_list_namespace output during a real run.")
 
     print("\nLog collection templates:")
     for index, (name, command) in enumerate(log_command_templates(args), 1):
+        if args.context:
+            command = shlex.join(
+                collect_only_command_argv(name, command, kube_context=args.context)
+            )
         print(f"{index:>2}. {name}")
         print(f"    command: {command}")
     print("    note: concrete pod/container log commands are generated after pod discovery during a real run.")
@@ -1633,7 +1677,7 @@ async def collect_snapshot(
     semaphore = asyncio.Semaphore(args.parallel)
     commands = status_commands(args, status_dir)
     status_tasks = [
-        collect_command(spec, status_dir, semaphore, reporter)
+        collect_command(spec, status_dir, semaphore, reporter, kube_context=args.context)
         for spec in commands
     ]
     status_tasks.append(collect_filtered_events(args, status_dir, semaphore, reporter))
@@ -1753,6 +1797,13 @@ def build_parser(*, use_environment_defaults: bool = True) -> argparse.ArgumentP
 
     parser = argparse.ArgumentParser(
         description="Collect parallel read-only Kubernetes/DataRobot troubleshooting snapshots."
+    )
+    parser.add_argument(
+        "--context",
+        help=(
+            "Kubernetes context for all kubectl and Helm commands. Manual runs default "
+            "to the current kubeconfig context; cron installation pins that context."
+        ),
     )
     parser.add_argument(
         "--namespace",
@@ -2103,10 +2154,13 @@ def scheduler_command_args(
     privacy_key_file: Path,
 ) -> list[str]:
     """Freeze the effective collection settings into the managed cron command."""
+    if not args.context:
+        raise scheduler.SchedulerError("A pinned Kubernetes context is required for cron.")
     command_args = [
         "--scheduled-run",
         "--no-cron-prompt",
         "--quiet",
+        f"--context={args.context}",
         "--namespace",
         args.namespace,
         "--core-namespace",
@@ -2146,6 +2200,8 @@ def scheduler_command_args(
         "--log-timestamps" if args.log_timestamps else "--no-log-timestamps",
         "--include-previous" if args.include_previous else "--no-include-previous",
     ]
+    if args.no_prune:
+        command_args.append("--no-prune")
     if args.release:
         command_args.extend(["--release", args.release])
     if args.privacy_redact_literals_file:
@@ -2181,7 +2237,20 @@ def kubernetes_config_path() -> Path:
     return Path.home() / ".kube" / "config"
 
 
+def ensure_scheduler_context(args: argparse.Namespace) -> None:
+    if args.context:
+        return
+    context = current_kubernetes_context()
+    if not context or context == "<unavailable>":
+        raise scheduler.SchedulerError(
+            "Could not determine the Kubernetes context. Select a kubeconfig context "
+            "or supply --context, then run --install-cron again."
+        )
+    args.context = context
+
+
 def install_scheduler(args: argparse.Namespace) -> bool:
+    ensure_scheduler_context(args)
     wrapper_path = COLLECTOR_DIR / "run_troubleshoot_collector.sh"
     privacy_key_file = (
         args.privacy_key_file
@@ -2189,8 +2258,9 @@ def install_scheduler(args: argparse.Namespace) -> bool:
         else scheduler.managed_privacy_key_path(wrapper_path)
     )
     privacy_key_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with contextlib.suppress(OSError):
-        privacy_key_file.parent.chmod(0o700)
+    if args.privacy_key_file is None:
+        with contextlib.suppress(OSError):
+            privacy_key_file.parent.chmod(0o700)
     load_or_create_privacy_key(privacy_key_file)
     run_config_path = scheduler.managed_run_config_path(wrapper_path)
     scheduler.write_scheduled_arguments(
@@ -2215,6 +2285,7 @@ def install_scheduler(args: argparse.Namespace) -> bool:
 
 
 def render_schedule_summary(args: argparse.Namespace) -> str:
+    ensure_scheduler_context(args)
     wrapper_path = COLLECTOR_DIR / "run_troubleshoot_collector.sh"
     privacy_key_file = (
         args.privacy_key_file
@@ -2228,10 +2299,12 @@ def render_schedule_summary(args: argparse.Namespace) -> str:
             f"- cadence: every {args.schedule_hours} hour(s), at minute {minute}",
             "- invocation: one independent snapshot per cron run",
             f"- retention: {args.retain_hours:g} hours",
+            "- automatic pruning: "
+            + ("disabled (--no-prune)" if args.no_prune else "enabled"),
             f"- storage limit: {args.max_storage_gib:g} GiB",
             f"- minimum free space: {args.min_free_gib:g} GiB",
             f"- output: {args.output_dir}",
-            f"- Kubernetes context: {current_kubernetes_context()}",
+            f"- Kubernetes context: {args.context} (pinned)",
             f"- Kubernetes config: {kubernetes_config_path()}",
             f"- stable local privacy key: {privacy_key_file}",
             "- uploads/telemetry: none",
@@ -2287,15 +2360,24 @@ def maybe_offer_scheduler(args: argparse.Namespace) -> None:
     ):
         return
 
+    try:
+        summary = render_schedule_summary(args)
+    except scheduler.SchedulerError as exc:
+        print(f"Collection completed; scheduling unavailable: {exc}", file=sys.stderr)
+        return
     print("\nKeep collecting snapshots automatically?")
-    print(render_schedule_summary(args))
+    print(summary)
     print(
         "The installer adds one clearly marked block to your user crontab and "
         "does not modify unrelated cron entries."
     )
     answer = input("Install this schedule now? [y/N] ").strip().lower()
     if answer in {"y", "yes"}:
-        install_scheduler(args)
+        try:
+            install_scheduler(args)
+        except scheduler.SchedulerError as exc:
+            print(f"Collection completed; schedule not installed: {exc}", file=sys.stderr)
+            return
         print("Scheduled collection installed.")
         print("Remove it later with: ./run_troubleshoot_collector.sh --remove-cron")
     else:
@@ -2368,6 +2450,11 @@ def validate_args(args: argparse.Namespace) -> None:
         )
     if args.scheduled_config is not None and not args.scheduled_run:
         raise SystemExit("--scheduled-config is valid only for a managed scheduled run.")
+    if args.scheduled_run and not args.context:
+        raise SystemExit(
+            "Scheduled collection requires a pinned Kubernetes context. "
+            "Run --install-cron again to refresh the scheduled configuration."
+        )
     if (
         not args.dry_run
         and not args.cron_status

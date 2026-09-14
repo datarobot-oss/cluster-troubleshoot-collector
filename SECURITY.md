@@ -26,7 +26,16 @@ in an evidence ZIP, and must never be attached to a Support case.
 The cron command uses absolute paths and a minimal tool `PATH`. Effective
 collection arguments are stored in an owner-only `scheduled-run.json`; optional
 `PYTHON_BIN` and `KUBECONFIG` paths are captured in the managed entry at
-installation time.
+installation time. The selected Kubernetes context is saved separately and
+passed explicitly to both `kubectl` and Helm, so changing the interactive
+current context does not redirect scheduled collection. Installation requires
+a resolvable current context or an explicit `--context` value.
+
+The cron shell applies `umask 077` before recreating a missing log directory
+or opening its log file. A customer-supplied privacy-key file does not cause
+permission changes to its existing parent directory. `--no-prune` is preserved
+in scheduled settings and prevents automatic evidence deletion.
+
 Review the exact entry with `--cron-status` after moving the collector, rotating
 cluster credentials, or changing kubeconfig. Re-run `--install-cron` to refresh
 it. Use `--remove-cron` before deleting or relocating the collector directory.

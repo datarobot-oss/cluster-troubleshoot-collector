@@ -167,6 +167,14 @@ Install or manage the schedule at any time:
 ./run_troubleshoot_collector.sh --remove-cron
 ```
 
+The installer saves the current Kubernetes context and uses it for every
+scheduled `kubectl` and Helm command. To select one explicitly, use
+`./run_troubleshoot_collector.sh --install-cron --context production`.
+Switching your interactive kubeconfig context afterward does not change the
+scheduled target. If the context cannot be determined, installation stops with
+instructions to select one. Schedules created without a pinned context must be
+refreshed with `--install-cron` after upgrading.
+
 To use a supported cadence other than three hours:
 
 ```bash
@@ -185,6 +193,14 @@ new invocation if the prior scheduled run is still active. Scheduler messages
 are kept in `<state-dir>/collector-logs/scheduler.log`; the file is bounded to
 approximately 2 MiB. Removing the schedule does not delete snapshots or the
 local privacy key.
+
+If the output directory or `collector-logs` is removed, the next cron invocation
+recreates the log directory with owner-only permissions before starting.
+Installing with `--no-prune` preserves that setting for scheduled runs; low
+free space then prevents collection instead of deleting old evidence.
+Supplying your own privacy-key file preserves its existing parent-directory
+permissions. A failure to install the optional schedule after collection is
+reported separately; the completed collection remains successful.
 
 The installer writes effective collection settings to an owner-only
 `scheduled-run.json` under the user's XDG config directory, keeping the cron
